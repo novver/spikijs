@@ -668,5 +668,18 @@ var spiki = (() => {
     };
 })();
 
-window.spiki = spiki;
+    window.spiki = spiki;
+
+    if (typeof document !== 'undefined') {
+        var init = () => {
+            document.dispatchEvent(new CustomEvent('spiki:init'));
+            spiki.start();
+        };
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', init);
+        } else {
+            init();
+        }
+    }
 })();

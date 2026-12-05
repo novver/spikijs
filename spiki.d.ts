@@ -12,10 +12,10 @@ export interface SpikiInstance {
     [key: string]: any;
 }
 
-export type ComponentFactory<T> = () => T & ThisType<T & SpikiInstance>;
+export type ComponentFactory<T = any> = () => T & ThisType<T & SpikiInstance>;
 
 export interface Spiki {
-    data<T extends object>(name: string, factory: ComponentFactory<T>): void;
+    data<T extends object = any>(name: string, ...factories: ComponentFactory<any>[]): void;
     start(): void;
     mount(element: Element): MountedComponent | undefined;
     unmount(element: Element): void;
