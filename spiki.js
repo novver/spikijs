@@ -5,6 +5,7 @@
 (function () {
 "use strict";
 
+
 var spiki = (() => {
     var nullObj = () => Object.create(null);
     var cmpReg = nullObj();
@@ -225,6 +226,7 @@ var spiki = (() => {
                     track(target, key);
                     return wrap(target[key]);
                 }
+                if (!(key in target)) track(target, key);
                 return wrap(Reflect.get(target, key, receiver));
             },
             set: (target, key, val, receiver) => {
@@ -774,7 +776,6 @@ var spiki = (() => {
         unmount: (el) => { if (el && el._m) el._m.unmount(); }
     };
 })();
-
 
 window.spiki = spiki;
 

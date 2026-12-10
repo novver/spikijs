@@ -222,6 +222,7 @@ var spiki = (() => {
                     track(target, key);
                     return wrap(target[key]);
                 }
+                if (!(key in target)) track(target, key);
                 return wrap(Reflect.get(target, key, receiver));
             },
             set: (target, key, val, receiver) => {
