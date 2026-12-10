@@ -6,64 +6,62 @@
 "use strict";
 
 var spiki = (() => {
-    // -------------------------------------------------------------------------
-    // 1. STATE & UTILS
-    // -------------------------------------------------------------------------
-    var cmpReg = Object.create(null);
+    var nullObj = () => Object.create(null);
+    var cmpReg = nullObj();
     var scheduler = [];
     var isFlushing = false;
     var activeEffect = null;
     var pauseTracking = false;
     var globalStore;
     var resolved = Promise.resolve();
+    var NO_VAL = {};
+    var has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 
-    var captureEvents = {
-        blur: 1,
-        focus: 1, 
-        scroll: 1, 
-        load: 1,
-        error: 1,
-        mouseenter: 1,
-        mouseleave: 1,
-        toggle: 1
-    };
+    var captureEvents = { blur:1, focus:1, scroll:1, load:1, error:1, mouseenter:1, mouseleave:1, toggle:1 };
 
     var nextTick = (fn) => {
-        if (!fn._q) {
-            fn._q = true;
-            scheduler.push(fn);
-            if (!isFlushing) {
-                isFlushing = true;
-                resolved.then(() => {
-                    var queue = scheduler;
-                    scheduler = [];
-                    isFlushing = false;
-                    for (var i = 0; i < queue.length; i++) {
-                        queue[i]._q = false;
-                        queue[i]();
-                    }
-                });
-            }
+        if (fn._q) return;
+        fn._q = true;
+        scheduler.push(fn);
+        if (!isFlushing) {
+            isFlushing = true;
+            resolved.then(() => {
+                var queue = scheduler;
+                scheduler = [];
+                isFlushing = false;
+                for (var i = 0; i < queue.length; i++) {
+                    queue[i]._q = false;
+                    queue[i]();
+                }
+            });
         }
     };
 
+    var parentOf = (scope, path) => {
+        if (typeof path === 'string') return scope;
+        var ctx = scope, i = 0;
+        while (i < path.length - 1 && ctx) ctx = ctx[path[i++]];
+        return ctx;
+    };
+    var lastKey = (path) => typeof path === 'string' ? path : path[path.length - 1];
+
     var evalPath = (scope, path) => {
-        var ctx = scope;
-        var val;
-        if (typeof path === 'string') {
-            val = scope ? scope[path] : undefined;
-        } else {
-            var i = 0, len = path.length;
-            while (i < len - 1 && ctx) {
-                ctx = ctx[path[i++]];
-            }
-            val = ctx ? ctx[path[len - 1]] : undefined;
-        }
+        var ctx = parentOf(scope, path);
+        var val = ctx && ctx[lastKey(path)];
         if (val === undefined) {
-            var displayPath = Array.isArray(path) ? path.join('.') : path;
-            console.warn('[spikijs] Property undefined: ' + displayPath);
+            console.warn('[spikijs] Property undefined: ' +
+                (Array.isArray(path) ? path.join('.') : path));
         }
         return { ctx: ctx, val: val };
+    };
+    var callPath = (scope, path, arg) => {
+        var res = evalPath(scope, path);
+        if (typeof res.val === 'function') return res.val.call(res.ctx, arg);
+    };
+    var marker = (el) => {
+        var end = document.createTextNode('');
+        el.replaceWith(end);
+        return end;
     };
 
     var getLIS = (arr) => {
@@ -89,130 +87,155 @@ var spiki = (() => {
         return res;
     };
 
-    // -------------------------------------------------------------------------
-    // 2. REACTIVITY
-    // -------------------------------------------------------------------------
     var arrMethods = ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse'];
-    var arrInst = {};
-    
-    arrMethods.forEach(method => {
+    var arrInst = nullObj();
+
+    var mi = arrMethods.length;
+    while (mi--) {
+        const method = arrMethods[mi];
         arrInst[method] = function(...args) {
+            var oldLen = this.length;
             pauseTracking = true;
-            try { return Array.prototype[method].apply(this, args); } 
-            finally { pauseTracking = false; trigger(this, 'length'); }
+            try { return Array.prototype[method].apply(this, args); }
+            finally {
+                pauseTracking = false;
+                trigger(this, '_v');
+                if (this.length !== oldLen) trigger(this, 'length');
+            }
         };
-    });
+    }
 
     var track = (target, key) => {
-        if (activeEffect) {
-            var deps = target._d || (Object.defineProperty(target, '_d', { 
-                value: Object.create(null), writable: true 
-            }), target._d);
-            var list = deps[key] || (deps[key] = []);
-            if (list.indexOf(activeEffect) === -1) {
-                list.push(activeEffect);
-                activeEffect.deps.push(list);
-            }
+        var deps = target._d;
+        if (!activeEffect) return deps && deps[key];
+        deps = deps || (Object.defineProperty(target, '_d', {
+            value: nullObj(), writable: true
+        }), target._d);
+        var dep = deps[key] || (deps[key] = new Set());
+        if (dep.v === undefined) { dep.v = 0; dep.t = target; dep.k = key; }
+        if (!dep.has(activeEffect)) {
+            dep.add(activeEffect);
+            activeEffect.d.push(dep);
+            activeEffect.v.push(dep.v);
         }
+        return dep;
+    };
+
+    var notify = (dep) => {
+        for (var effect of dep) effect.s ? effect.s(effect) : effect();
     };
 
     var trigger = (target, key) => {
         if (!pauseTracking && target._d && target._d[key]) {
-            var effects = target._d[key].slice();
-            var i = 0, len = effects.length;
-            for (; i < len; i++) {
-                var effect = effects[i];
-                effect.sched ? effect.sched(effect) : effect();
-            }
+            var dep = target._d[key];
+            dep.v = (dep.v || 0) + 1;
+            notify(dep);
         }
     };
 
-    var cleanup = (runner) => {
-        var i = runner.deps.length;
+    var cleanup = (runner, dispose) => {
+        var i = runner.d.length;
         while (i--) {
-            var list = runner.deps[i];
-            var idx = list.indexOf(runner);
-            if (idx !== -1) { 
-                list[idx] = list[list.length - 1]; 
-                list.pop(); 
+            var dep = runner.d[i];
+            dep.delete(runner);
+            if (dispose && !dep.size) {
+                if (dep.c && dep.c.r) { cleanup(dep.c.r, true); dep.c.a = false; }
+                if (dep.t && dep.t._d && dep.t._d[dep.k] === dep) delete dep.t._d[dep.k];
             }
         }
-        runner.deps = [];
+        runner.d.length = 0;
+        if (runner.v) runner.v.length = 0;
+    };
+
+    var runTracked = (runner, fn) => {
+        cleanup(runner);
+        var prev = activeEffect;
+        activeEffect = runner;
+        try { return fn(); } finally { activeEffect = prev; }
     };
 
     var effect = (fn, sched) => {
         var runner = () => {
-            cleanup(runner);
-            var prev = activeEffect;
-            activeEffect = runner;
-            try { fn(); } finally { activeEffect = prev; }
+            if (runner.x) return;
+            if (runner.r) {
+                var changed = false;
+                for (var i = 0; i < runner.d.length; i++) {
+                    var dep = runner.d[i];
+                    if (dep.c && dep.c.d && dep.c.r) dep.c.r();
+                    if (dep.v !== runner.v[i]) changed = true;
+                }
+                if (!changed) return;
+            }
+            runTracked(runner, () => { fn(); runner.r = true; });
         };
-        runner.deps = [];
-        runner.sched = sched;
+        runner.d = [];
+        runner.v = [];
+        runner.s = sched;
         runner();
-        return () => cleanup(runner);
+        return () => { runner.x = true; cleanup(runner, true); };
     };
 
-    var isPlain = (o) => !!o && typeof o === 'object' && (!o.constructor || o.constructor === Object || Array.isArray(o));
+    var isPlain = (o) => o && typeof o === 'object' && (!o.constructor || o.constructor === Object || Array.isArray(o));
+    var wrap = (v) => isPlain(v) ? makeReactive(v) : v;
+    var addEffect = (arr, fn) => arr.push(effect(fn, nextTick));
 
     var makeReactive = (obj) => {
         if (!isPlain(obj) || obj._y) return obj;
-        if (Object.prototype.hasOwnProperty.call(obj, '_p')) return obj._p;
+        if (has(obj, '_p')) return obj._p;
 
+        var isArr = Array.isArray(obj);
         var proxy = new Proxy(obj, {
             get: (target, key, receiver) => {
+                if (typeof key !== 'string') return Reflect.get(target, key, receiver);
                 if (key === '_y') return receiver === target._p;
                 if (key === '_t') return target;
-                if (key === '_d') return target._d;
-                if (key === '_i') return target._i;
-                if (key === '_c') return target._c;
+                if (key === '_d' || key === '_i' || key === '_c') return target[key];
+                if (isArr && arrInst[key]) return arrInst[key];
 
-                if (Array.isArray(target) && arrInst.hasOwnProperty(key)) return arrInst[key];
-                var desc = Object.getOwnPropertyDescriptor(target, key);
-                if (desc && desc.get) {
-                    var c = target._c = target._c || {};
-                    var comp = c[key];
-                    if (!comp) {
-                        var r = () => {
-                            cleanup(r);
-                            var prev = activeEffect;
-                            activeEffect = r;
-                            try {
-                                comp.v = desc.get.call(receiver);
-                                comp.d = false;
-                            } finally {
-                                activeEffect = prev;
-                            }
-                        };
-                        r.deps = [];
-                        r.sched = () => {
-                            if (!comp.d) {
-                                comp.d = true;
-                                trigger(target, key);
-                            }
-                        };
-                        comp = c[key] = { d: true, r: r };
-                    }
-                    if (comp.d) comp.r();
-                    track(target, key);
-                    return isPlain(comp.v) ? makeReactive(comp.v) : comp.v;
+                var comp = target._c && has(target._c, key) ? target._c[key] : null;
+                var desc = comp ? null : Object.getOwnPropertyDescriptor(target, key);
+                if (!comp && desc && desc.get) {
+                    var r = () => runTracked(r, () => {
+                        var old = comp.v, had = comp.h;
+                        comp.v = desc.get.call(receiver);
+                        comp.h = true;
+                        comp.d = false;
+                        comp.e = r.d.length > 0;
+                        comp.a = comp.e;
+                        if (had && comp.v !== old && comp.p) comp.p.v++;
+                    });
+                    r.d = [];
+                    r.v = [];
+                    r.s = () => {
+                        if (!comp.d) {
+                            comp.d = true;
+                            if (comp.p && comp.p.size) notify(comp.p);
+                            else { cleanup(r, true); comp.a = false; }
+                        }
+                    };
+                    comp = (target._c = target._c || nullObj())[key] = { d: true, r: r };
                 }
-                if (Object.prototype.hasOwnProperty.call(target, key)) {
-                    track(target, key);
+                if (comp) {
+                    if (comp.d || (comp.h && comp.e && !comp.a)) comp.r();
+                    var dep = track(target, key);
+                    if (dep) { dep.c = comp; comp.p = dep; }
+                    return wrap(comp.v);
                 }
-                var res = Reflect.get(target, key, receiver);
-                return isPlain(res) ? makeReactive(res) : res;
+                if (desc) {
+                    track(target, key);
+                    return wrap(target[key]);
+                }
+                return wrap(Reflect.get(target, key, receiver));
             },
             set: (target, key, val, receiver) => {
                 var old = target[key];
-                var isArr = Array.isArray(target);
-                var hadKey = isArr ? Number(key) < target.length : Object.prototype.hasOwnProperty.call(target, key);
-                
+                var hadKey = isArr ? Number(key) < target.length : has(target, key);
+
                 if (target._i && !hadKey) {
                     var proto = Object.getPrototypeOf(target);
                     while (proto && proto !== Object.prototype) {
                         var rawProto = proto._t || proto;
-                        if (Object.prototype.hasOwnProperty.call(rawProto, key)) {
+                        if (has(rawProto, key)) {
                             proto[key] = val;
                             return true;
                         }
@@ -220,49 +243,44 @@ var spiki = (() => {
                     }
                 }
 
+                if (hadKey && val === old) {
+                    var desc = Object.getOwnPropertyDescriptor(target, key);
+                    if (desc && 'value' in desc) return true;
+                }
                 var res = Reflect.set(target, key, val, receiver);
-                if (!pauseTracking && res) {
-                    if (!hadKey || val !== old || (val && typeof val === 'object')) {
-                        trigger(target, key);
-                        if (isArr) trigger(target, 'length');
-                        else if (!hadKey) trigger(target, '_k');
-                    }
+                if (!pauseTracking && res && (!hadKey || val !== old)) {
+                    trigger(target, key);
+                    if (isArr) {
+                        trigger(target, '_v');
+                        if (!hadKey && key !== 'length') trigger(target, 'length');
+                    } else if (!hadKey) trigger(target, '_k');
                 }
                 return res;
             },
             deleteProperty: (target, key) => {
-                var hadKey = Object.prototype.hasOwnProperty.call(target, key);
+                var hadKey = has(target, key);
                 var res = Reflect.deleteProperty(target, key);
                 if (res && hadKey) {
                     trigger(target, key);
-                    if (Array.isArray(target)) trigger(target, 'length');
-                    else trigger(target, '_k');
+                    trigger(target, isArr ? '_v' : '_k');
                 }
                 return res;
             },
             ownKeys: (target) => {
-                track(target, '_k');
+                track(target, isArr ? '_v' : '_k');
                 return Reflect.ownKeys(target);
             }
         });
-        
+
         Object.defineProperty(obj, '_p', { value: proxy });
         return proxy;
     };
 
     globalStore = makeReactive({});
 
-    // -------------------------------------------------------------------------
-    // 3. DOM & COMPONENT ENGINE
-    // -------------------------------------------------------------------------
     var domOps = Object.create(null);
-    domOps.text = (el, val) => { 
-        val = val == null ? '' : val;
-        if (el.textContent !== String(val)) el.textContent = val;
-    };
-    domOps.html = (el, val) => { 
-        if (el.innerHTML != val) el.innerHTML = val == null ? '' : val; 
-    };
+    domOps.text = (el, val) => { el.textContent = val == null ? '' : val; };
+    domOps.html = (el, val) => { el.innerHTML = val == null ? '' : val; };
     domOps.value = (el, val) => {
         if (el.type === 'checkbox') el.checked = !!val;
         else if (el.type === 'radio') el.checked = (el.value == val);
@@ -273,52 +291,150 @@ var spiki = (() => {
     };
     domOps.attr = (el, val, name) => {
         if (val == null || val === false) el.removeAttribute(name);
-        else {
-            var str = val === true ? '' : String(val);
-            if (el.getAttribute(name) !== str) el.setAttribute(name, str);
-        }
+        else el.setAttribute(name, val === true ? '' : String(val));
     };
     domOps.class = (el, val) => {
-        var base = el._n || '';
-        var obj = Object.create(null);
-        base.split(/\s+/).forEach(c => c && (obj[c] = 1));
-
+        if (!el._b) {
+            var base = (el._n || '').split(/\s+/);
+            el._b = [];
+            for (var i = 0; i < base.length; i++) if (base[i]) el._b.push(base[i]);
+        }
+        var set = new Set(el._b);
         if (typeof val === 'string') {
-            val.split(/\s+/).forEach(c => c && (obj[c] = 1));
+            var parts = val.split(/\s+/);
+            for (var i = 0; i < parts.length; i++) if (parts[i]) set.add(parts[i]);
         } else if (val) {
-            for (var k in val) val[k] ? (obj[k] = 1) : delete obj[k];
-        }        
-        var res = Object.keys(obj).join(' ');
-        if ((el.getAttribute('class') || '') !== res) el.setAttribute('class', res);
+            for (var k in val) val[k] ? set.add(k) : set.delete(k);
+        }
+        var res = '';
+        for (var c of set) res += (res ? ' ' : '') + c;
+        if (el._lc !== res) { el._lc = res; el.setAttribute('class', res); }
+    };
+
+    var parsePath = (v) => v.indexOf('.') === -1 ? v : v.split('.');
+    var add = (o, k, v) => (o[k] || (o[k] = [])).push(v);
+    var runCleanups = (arr) => { var i = arr.length; while (i--) arr[i](); };
+    var eachChild = (el, fn) => {
+        var child = el.firstElementChild, idx = 0;
+        while (child) {
+            var next = child.nextElementSibling;
+            fn(child, idx++);
+            child = next;
+        }
+    };
+
+    var compilePlan = (el, isRoot, ignoreIf) => {
+        if (el.nodeType !== 1 || el.hasAttribute('s-ignore')) return null;
+        if (!isRoot && el.hasAttribute('s-data')) return { k: 'cmp' };
+
+        var directiveIf = !ignoreIf && el.getAttribute('s-if');
+        if (directiveIf) {
+            var neg = directiveIf[0] === '!';
+            return {
+                k: 'if',
+                p: parsePath(neg ? directiveIf.slice(1) : directiveIf),
+                n: neg,
+                s: compilePlan(el, true, true)
+            };
+        }
+
+        var directiveFor = el.tagName === 'TEMPLATE' && el.getAttribute('s-for');
+        if (directiveFor) {
+            var inIdx = directiveFor.indexOf(' in ');
+            if (inIdx === -1) return null;
+            var leftParts = directiveFor.slice(0, inIdx).trim().replace(/[()]/g, '').split(',');
+            var keyAttr = el.getAttribute('s-key');
+            var nodes = el.content.childNodes;
+            var rowPlans = new Array(nodes.length);
+            var i = nodes.length;
+            while (i--) {
+                rowPlans[i] = nodes[i].nodeType === 1 ? compilePlan(nodes[i], false) : null;
+            }
+            return {
+                k: 'for',
+                a: leftParts[0].trim(),
+                ia: leftParts[1] ? leftParts[1].trim() : null,
+                lp: parsePath(directiveFor.slice(inIdx + 4).trim()),
+                kp: keyAttr ? parsePath(keyAttr) : null,
+                rp: rowPlans
+            };
+        }
+
+        var plan = { k: 'el' };
+        var attrs = el.attributes;
+        var i = attrs.length;
+        while (i--) {
+            var attrName = attrs[i].name;
+            var attrValue = attrs[i].value;
+            if (attrName === 'class') { plan.cls = attrValue; continue; }
+            if (attrName.charCodeAt(0) === 58) { // :attr
+                var neg = attrValue.charCodeAt(0) === 33;
+                add(plan, 'b', {
+                    t: 'attr', n: attrName.slice(1),
+                    p: parsePath(neg ? attrValue.slice(1) : attrValue), g: neg
+                });
+            } else if (attrName.charCodeAt(0) === 115 && attrName.charCodeAt(1) === 45) { // s-*
+                var type = attrName.slice(2);
+                if (type === 'data' || type === 'if' || type === 'for' ||
+                    type === 'key' || type === 'ignore') continue;
+                if (type === 'ref') { add(plan, 'r', attrValue); continue; }
+                var path = parsePath(attrValue);
+                if (type === 'init' || type === 'destroy' || type === 'effect') {
+                    add(plan, 'o', { t: type, p: path });
+                } else if (type === 'model') {
+                    add(plan, 'b', { t: 'value', p: path });
+                    var evt = (el.type === 'checkbox' || el.type === 'radio' || el.tagName === 'SELECT')
+                        ? 'change' : 'input';
+                    add(plan, 'h', { t: evt, p: path, m: 1 });
+                } else {
+                    add(plan, domOps[type] ? 'b' : 'h', { t: type, p: path });
+                }
+            }
+        }
+
+        var children = [], anyChild = false;
+        eachChild(el, (child) => {
+            var childPlan = compilePlan(child, false);
+            if (childPlan) anyChild = true;
+            children.push(childPlan);
+        });
+        if (anyChild) plan.c = children;
+
+        if (!plan.b && !plan.h && !plan.o && !plan.r && !plan.c) {
+            return null;
+        }
+        return plan;
     };
 
     var mount = (rootElement, parentScope) => {
         if (rootElement._m) return rootElement._m;
-        
+
         var name = rootElement.getAttribute('s-data');
         if (!cmpReg[name]) return;
 
         var data = cmpReg[name]();
         if (parentScope) Object.setPrototypeOf(data, parentScope);
-        
+
         var state = makeReactive(data);
-        state.$refs = {}; 
-        state.$root = rootElement; 
-        state.$store = globalStore; 
+        state.$refs = {};
+        state.$root = rootElement;
+        state.$store = globalStore;
         state.$parent = parentScope;
-        
+
         var cleanups = [];
-        var listeners = Object.create(null);
+        var listeners = nullObj();
 
         var handle = (event) => {
             var target = event.target;
-            if (event.type === 'input' && target._c) return;
+            var type = event.type;
+            if (type === 'compositionstart') { target._c = true; return; }
+            if (type === 'compositionend') { target._c = false; type = 'input'; }
+            else if (type === 'input' && target._c) return;
             var limit = rootElement.parentNode;
-            var type = event.type; 
-        
+
             while (target && target !== limit && !event.cancelBubble) {
                 var handlers = target._h && target._h[type];
-                
+
                 if (handlers) {
                     var scope = target._s;
                     if (!scope || scope.$root !== state.$root) {
@@ -329,29 +445,19 @@ var spiki = (() => {
                     while (i--) {
                         var handler = handlers[i];
                         var path = handler.p;
-        
-                        if (handler.model) {
+
+                        if (handler.m) {
                             var val = target.type === 'checkbox' ? target.checked : target.value;
                             if (target.type === 'number' || target.type === 'range') {
                                 val = val === '' ? '' : +val;
                             }
-                            if (typeof path === 'string') {
-                                if (scope) scope[path] = val;
-                            } else {
-                                var ctx = scope;
-                                var k = 0, kLen = path.length - 1;
-                                while (k < kLen && ctx) ctx = ctx[path[k++]];
-                                if (ctx) ctx[path[kLen]] = val;
-                            }
+                            var ctx = parentOf(scope, path);
+                            if (ctx) ctx[lastKey(path)] = val;
                         } else {
-                            var result = evalPath(scope, path);
-                            if (typeof result.val === 'function') {
-                                Object.defineProperty(event, 'currentTarget', {
-                                    configurable: true,
-                                    value: target
-                                });
-                                result.val.call(result.ctx, event);
-                            }
+                            Object.defineProperty(event, 'currentTarget', {
+                                configurable: true, value: target
+                            });
+                            callPath(scope, path, event);
                         }
                         if (event.cancelBubble) break;
                     }
@@ -367,256 +473,254 @@ var spiki = (() => {
             }
         };
 
-        var walk = (el, scope, parentCleanups) => {
-            if (el.nodeType !== 1 || el.hasAttribute('s-ignore')) return;
+        var runBinding = (binding, el, scope) => {
+            var ctx = parentOf(scope, binding.p);
+            var val = ctx && ctx[lastKey(binding.p)];
+            if (typeof val === 'function') val = val.call(ctx, el);
+            if (binding.t === 'attr' && binding.g) val = !val;
+            if (val === binding._v && (val === null || typeof val !== 'object')) return;
+            binding._v = val;
+            if (binding.t === 'attr') {
+                if (binding.n === 'class') domOps.class(el, val);
+                else domOps.attr(el, val, binding.n);
+            } else {
+                domOps[binding.t](el, val);
+            }
+        };
 
-            if (el !== rootElement && el.hasAttribute('s-data')) {
+        var applyPlan = (plan, el, scope, parentCleanups) => {
+            if (!plan) return;
+
+            if (plan.k === 'cmp') {
                 var component = mount(el, scope);
                 if (component) parentCleanups.push(component.unmount);
                 return;
             }
 
-            var directiveIf = el.getAttribute('s-if');
-            var directiveFor = !directiveIf && el.tagName === 'TEMPLATE' && el.getAttribute('s-for');
-            var bindings = [];
-
-            if (el.hasAttribute('class') && !el._n) el._n = el.getAttribute('class');
-
-            if (directiveIf) {
-                var end = document.createTextNode('');
+            if (plan.k === 'if') {
+                var end = marker(el);
                 var active = null;
                 var cBranch = [];
-                el.replaceWith(end);
-                var negate = directiveIf[0] === '!';
-                var path = negate ? directiveIf.slice(1) : directiveIf;
-                var p = path.indexOf('.') === -1 ? path : path.split('.');
-                
-                parentCleanups.push(() => { var i = cBranch.length; while (i--) cBranch[i](); });
-                
-                return parentCleanups.push(effect(() => {
-                    var show = evalPath(scope, p).val;
-                    if (negate) show = !show;
+                parentCleanups.push(() => runCleanups(cBranch));
+                addEffect(parentCleanups, () => {
+                    var show = evalPath(scope, plan.p).val;
+                    if (plan.n) show = !show;
                     if (show) {
                         if (!active) {
-                            active = el.cloneNode(true); 
+                            active = el.cloneNode(true);
                             active.removeAttribute('s-if');
-                            walk(active, scope, cBranch);
+                            applyPlan(plan.s, active, scope, cBranch);
                             end.parentNode.insertBefore(active, end);
                         }
                     } else if (active) {
-                        var i = cBranch.length; while (i--) cBranch[i](); cBranch = []; active.remove(); active = null;
+                        runCleanups(cBranch); cBranch.length = 0;
+                        active.remove(); active = null;
                     }
-                }, nextTick));
+                });
+                return;
             }
 
-            if (directiveFor) {
-                var inIdx = directiveFor.indexOf(' in ');
-                if (inIdx !== -1) {
-                    var leftSide = directiveFor.slice(0, inIdx).trim();
-                    var listKey = directiveFor.slice(inIdx + 4).trim();
-                    var leftParts = leftSide.replace(/[()]/g, '').split(',');
-                    var alias = leftParts[0].trim();
-                    var idxAlias = leftParts[1] ? leftParts[1].trim() : null;
-                    var listPath = listKey.indexOf('.') === -1 ? listKey : listKey.split('.');
-                    var keyAttr = el.getAttribute('s-key');
-                    var keyPath = keyAttr ? (keyAttr.indexOf('.') === -1 ? keyAttr : keyAttr.split('.')) : null;
-
-                    var end = document.createTextNode('');
-                    var nodePool = Object.create(null);
-                    el.replaceWith(end);
-
-                    parentCleanups.push(() => { 
-                        for (var k in nodePool) nodePool[k].cleanups.forEach(c => c()); 
-                    });
-
-                    return parentCleanups.push(effect(() => {
-                        var list = evalPath(scope, listPath).val || [];
-                        if (typeof list === 'number') {
-                            list = Array.from({ length: Math.max(0, Math.floor(list)) }, (_, i) => i + 1);
+            if (plan.k === 'for') {
+                var alias = plan.a, idxAlias = plan.ia;
+                var listPath = plan.lp, keyPath = plan.kp;
+                var end = marker(el);
+                var nodePool = new Map();
+                var gen = 0;
+                var selCache;
+                parentCleanups.push(() => {
+                    for (var row of nodePool.values()) runCleanups(row.c);
+                    nodePool.clear();
+                });
+                addEffect(parentCleanups, () => {
+                    var list = evalPath(scope, listPath).val || [];
+                    if (typeof list === 'number') {
+                        var count = Math.max(0, Math.floor(list));
+                        list = new Array(count);
+                        var i = count;
+                        while (i--) list[i] = i + 1;
+                    }
+                    var isArr = Array.isArray(list);
+                    var rawList = (list && typeof list === 'object') ? (list._t || list) : list;
+                    var keys = null;
+                    if (isArr) {
+                        track(rawList, '_v');
+                    } else {
+                        keys = Object.keys(rawList);
+                        if (rawList && typeof rawList === 'object') {
+                            track(rawList, '_k');
+                            var ki = keys.length;
+                            while (ki--) track(rawList, keys[ki]);
                         }
-                        if (Array.isArray(list)) track(list, 'length');
+                    }
+                    var len = isArr ? rawList.length : keys.length;
 
-                        var isArr = Array.isArray(list);
-                        var keys = isArr ? list : Object.keys(list);
-                        var len = isArr ? list.length : keys.length;
+                    gen++;
+                    var newRows = new Array(len);
+                    var seqIndices = new Array(len);
+                    var newIndices = [];
+                    var moved = false, maxOldIdx = 0;
 
-                        var usedKeys = Object.create(null);
-                        var newRows = new Array(len);
-                        var seqIndices = new Array(len);
-                        var moved = false, maxOldIdx = 0;
-
-                        // 1. Reuse/create rows & detect index movement
-                        for (var i = 0; i < len; i++) {
-                            var key = isArr ? i : keys[i];
-                            var item = list[key];
-                            var unique = (keyPath ? evalPath(item, keyPath).val : null) ?? key;
-                            if (usedKeys[unique]) unique += '_' + i;
-                            usedKeys[unique] = true;
-
-                            var row = nodePool[unique];
-                            if (row) {
-                                row.scope[alias] = item;
-                                if (idxAlias) row.scope[idxAlias] = key;
-                                seqIndices[i] = row.oldIdx;
-                                row.oldIdx < maxOldIdx ? (moved = true) : (maxOldIdx = row.oldIdx);
-                            } else {
-                                var clone = el.content.cloneNode(true);
-                                var rowData = Object.create(scope);
-                                Object.defineProperty(rowData, '_i', { value: true });
-                                rowData[alias] = item; if (idxAlias) rowData[idxAlias] = key;
-                                var rowScope = makeReactive(rowData);
-                                var rowNodes = Array.prototype.slice.call(clone.childNodes);
-                                var rowCleanups = [];
-                                for (var n = 0; n < rowNodes.length; n++) walk(rowNodes[n], rowScope, rowCleanups);
-                                nodePool[unique] = row = { nodes: rowNodes, scope: rowScope, cleanups: rowCleanups, oldIdx: -1 };
-                                seqIndices[i] = -1;
+                    for (var i = 0; i < len; i++) {
+                        var key = isArr ? i : keys[i];
+                        var item = rawList[key];
+                        var unique = key;
+                        if (keyPath) {
+                            var kctx = parentOf(item, keyPath);
+                            var kv = kctx ? kctx[lastKey(keyPath)] : null;
+                            unique = kv == null ? key : kv;
+                        }
+                        var row = nodePool.get(unique);
+                        if (row && row.g === gen) {
+                            unique = String(unique) + '_' + i;
+                            row = nodePool.get(unique);
+                        }
+                        if (row) {
+                            if (row.r[alias] !== item) row.s[alias] = item;
+                            if (idxAlias && row.r[idxAlias] !== key) row.s[idxAlias] = key;
+                            seqIndices[i] = row.o;
+                            row.o < maxOldIdx ? (moved = true) : (maxOldIdx = row.o);
+                        } else {
+                            var clone = el.content.cloneNode(true);
+                            var rowData = Object.create(scope);
+                            Object.defineProperty(rowData, '_i', { value: true });
+                            rowData[alias] = item; if (idxAlias) rowData[idxAlias] = key;
+                            var rowScope = makeReactive(rowData);
+                            var rowNodes = Array.prototype.slice.call(clone.childNodes);
+                            var rowCleanups = [];
+                            for (var n = 0; n < rowNodes.length; n++) {
+                                if (plan.rp[n]) applyPlan(plan.rp[n], rowNodes[n], rowScope, rowCleanups);
                             }
-                            row.oldIdx = i;
-                            newRows[i] = row;
+                            row = { n: rowNodes, s: rowScope, r: rowData, c: rowCleanups, o: -1, g: gen };
+                            nodePool.set(unique, row);
+                            seqIndices[i] = -1;
+                            newIndices.push(i);
                         }
+                        row.g = gen;
+                        row.o = i;
+                        newRows[i] = row;
+                    }
 
-                        // 2. Cleanup obsolete nodes
-                        for (var k in nodePool) {
-                            if (!usedKeys[k]) {
-                                nodePool[k].cleanups.forEach(c => c());
-                                nodePool[k].nodes.forEach(n => n.remove());
-                                delete nodePool[k];
+                    if (nodePool.size > len) {
+                        for (var entry of nodePool) {
+                            var row = entry[1];
+                            if (row.g !== gen) {
+                                runCleanups(row.c);
+                                var n = row.n.length;
+                                while (n--) row.n[n].remove();
+                                nodePool.delete(entry[0]);
                             }
                         }
+                    }
 
-                        // 3. Move/insert DOM nodes via LIS backwards
-                        var parent = end.parentNode;
-                        if (parent && len > 0) {
-                            var lis = moved ? getLIS(seqIndices) : [];
+                    var parent = end.parentNode;
+                    var insert = (nodes, ref) => {
+                        for (var n = 0; n < nodes.length; n++) parent.insertBefore(nodes[n], ref);
+                    };
+                    if (parent && len > 0 && (moved || newIndices.length)) {
+                        if (moved) {
+                            var lis = getLIS(seqIndices);
                             var lisIdx = lis.length - 1;
                             var nextSibling = end;
-
-                            for (var i = len - 1; i >= 0; i--) {
-                                var row = newRows[i];
-                                var nodes = row.nodes;
-                                var isNew = seqIndices[i] === -1;
-
-                                if (isNew || (moved && (lisIdx < 0 || i !== lis[lisIdx]))) {
-                                    for (var n = nodes.length - 1; n >= 0; n--) {
-                                        parent.insertBefore(nodes[n], nextSibling);
-                                        nextSibling = nodes[n];
-                                    }
+                            var i = len;
+                            while (i--) {
+                                var nodes = newRows[i].n;
+                                if (seqIndices[i] === -1 || lisIdx < 0 || i !== lis[lisIdx]) {
+                                    insert(nodes, nextSibling);
+                                    if (nodes[0]) nextSibling = nodes[0];
                                 } else {
-                                    if (moved) lisIdx--;
-                                    nextSibling = nodes[0];
+                                    lisIdx--;
+                                    nextSibling = nodes[0] || end;
                                 }
                             }
+                        } else if (newIndices[0] === len - newIndices.length) {
+                            var frag = document.createDocumentFragment();
+                            for (var k = 0; k < newIndices.length; k++) {
+                                var nodes = newRows[newIndices[k]].n;
+                                for (var n = 0; n < nodes.length; n++) frag.appendChild(nodes[n]);
+                            }
+                            parent.insertBefore(frag, end);
+                        } else {
+                            var k = newIndices.length;
+                            while (k--) {
+                                var i = newIndices[k];
+                                insert(newRows[i].n, (i + 1 < len && newRows[i + 1].n[0]) || end);
+                            }
                         }
+                    }
 
-                        var sel = end.parentElement && end.parentElement.closest('select');
-                        if (sel && sel._v !== undefined && sel.value != sel._v) sel.value = sel._v == null ? '' : sel._v;
-                    }, nextTick));
-                }
+                    if (selCache === undefined) {
+                        selCache = (end.parentElement && end.parentElement.closest('select')) || null;
+                    }
+                    if (selCache && selCache._v !== undefined && selCache.value != selCache._v) {
+                        selCache.value = selCache._v == null ? '' : selCache._v;
+                    }
+                });
+                return;
             }
 
-            if (el.hasAttributes()) {
-                var attrs = el.attributes;
-                var i = attrs.length;
-                while (i--) {
-                    var attr = attrs[i];
-                    var attrName = attr.name;
-                    var attrValue = attr.value;
-                    
-                    if (attrName.charCodeAt(0) === 58) { 
-                        var realName = attrName.slice(1);
-                        var neg = attrValue.charCodeAt(0) === 33; 
-                        var rawPath = neg ? attrValue.slice(1) : attrValue;
-                        var p = rawPath.indexOf('.') === -1 ? rawPath : rawPath.split('.');
-                        bindings.push({ type: 'attr', name: realName, path: p, neg: neg });
-                    } 
-                    else if (attrName.charCodeAt(0) === 115 && attrName.charCodeAt(1) === 45) {
-                        let type = attrName.slice(2);
-                        let p = attrValue.indexOf('.') === -1 ? attrValue : attrValue.split('.');
-
-                        if (type === 'init' || type === 'destroy') {
-                            ((type, path) => {
-                                var result = evalPath(scope, path);
-                                if (typeof result.val === 'function') {
-                                    if (type === 'init') {
-                                        nextTick(() => {
-                                            var cleanupFn = result.val.call(result.ctx, el);
-                                            if (typeof cleanupFn === 'function') parentCleanups.push(cleanupFn);
-                                        });
-                                    }
-                                    else parentCleanups.push(() => result.val.call(result.ctx, el));
-                                }
-                            })(type, p);
-                        }
-                        else if (type === 'effect') {
-                            parentCleanups.push(effect(() => {
-                                var res = evalPath(scope, p);
-                                if (typeof res.val === 'function') res.val.call(res.ctx, el);
-                            }, nextTick));
-                        }
-                        else if (type === 'model') {
-                             bindings.push({ type: 'value', path: p });
-                             el._s = scope; el._h = el._h || {};
-                             var evt = (el.type === 'checkbox' || el.type === 'radio' || el.tagName==='SELECT') ? 'change' : 'input';
-                             
-                             if (evt === 'input') {
-                                 el.addEventListener('compositionstart', () => el._c = true);
-                                 el.addEventListener('compositionend', () => { 
-                                     el._c = false; 
-                                     el.dispatchEvent(new Event('input', { bubbles: true })); 
-                                 });
-                             }
-
-                             (el._h[evt] = el._h[evt] || []).push({ model: true, p: p });
-                             addListen(evt);
-                        } else if (type === 'ref') {
-                            state.$refs[attrValue] = el;
-                        } else if (domOps[type]) {
-                            bindings.push({ type: type, path: p });
-                        } else {
-                            el._s = scope; el._h = el._h || {};
-                             (el._h[type] = el._h[type] || []).unshift({ p: p });
-                            addListen(type);
-                        }
+            if (plan.cls && !el._n) el._n = plan.cls;
+            if (plan.r) for (var i = 0; i < plan.r.length; i++) {
+                const refName = plan.r[i];
+                state.$refs[refName] = el;
+                parentCleanups.push(() => {
+                    if (state.$refs[refName] === el) delete state.$refs[refName];
+                });
+            }
+            if (plan.o) for (var hi = 0; hi < plan.o.length; hi++) {
+                const hook = plan.o[hi];
+                if (hook.t === 'effect') {
+                    addEffect(parentCleanups, () => callPath(scope, hook.p, el));
+                } else {
+                    const result = evalPath(scope, hook.p);
+                    if (typeof result.val !== 'function') return;
+                    if (hook.t === 'init') {
+                        nextTick(() => {
+                            var fn = result.val.call(result.ctx, el);
+                            if (typeof fn === 'function') parentCleanups.push(fn);
+                        });
+                    } else {
+                        parentCleanups.push(() => result.val.call(result.ctx, el));
                     }
                 }
             }
-
-            if (bindings.length) {
-                parentCleanups.push(effect(() => {
-                    var i = bindings.length;
-                    while (i--) {
-                        var binding = bindings[i];
-                        var result = evalPath(scope, binding.path);
-                        var val = (typeof result.val === 'function') ? result.val.call(result.ctx, el) : result.val;
-                        
-                        if (binding.type === 'attr') {
-                            if (binding.neg) val = !val;
-                            if (binding.name === 'class') domOps.class(el, val);
-                            else domOps.attr(el, val, binding.name);
-                        } else {
-                            domOps[binding.type](el, val);
+            if (plan.h) {
+                el._s = scope;
+                el._h = nullObj();
+                for (var i = 0; i < plan.h.length; i++) {
+                    var handler = plan.h[i];
+                    var list = el._h[handler.t] || (el._h[handler.t] = []);
+                    if (handler.m) {
+                        list.push(handler);
+                        if (handler.t === 'input') {
+                            addListen('compositionstart');
+                            addListen('compositionend');
                         }
-                    }
-                }, nextTick));
+                    } else list.unshift(handler);
+                    addListen(handler.t);
+                }
             }
-
-            var child = el.firstChild;
-            while (child) { 
-                var nextSibling = child.nextSibling; 
-                walk(child, scope, parentCleanups); 
-                child = nextSibling; 
+            if (plan.b) for (var i = 0; i < plan.b.length; i++) {
+                const desc = plan.b[i];
+                const binding = { t: desc.t, n: desc.n, p: desc.p, g: desc.g, _v: NO_VAL };
+                addEffect(parentCleanups, () => runBinding(binding, el, scope));
             }
+            if (plan.c) eachChild(el, (child, idx) => {
+                if (plan.c[idx]) applyPlan(plan.c[idx], child, scope, parentCleanups);
+            });
         };
 
-        walk(rootElement, state, cleanups);
+        applyPlan(compilePlan(rootElement, true), rootElement, state, cleanups);
         if (state.init) state.init();
 
         var instance = {
             unmount: () => {
                 if (state.destroy) state.destroy.call(state);
-                var i = cleanups.length; while (i--) cleanups[i]();
+                runCleanups(cleanups);
                 for(var k in listeners) rootElement.removeEventListener(k, handle, !!captureEvents[k]);
-                if (state._c) for (var k in state._c) cleanup(state._c[k].r);
+                if (state._c) for (var k in state._c) {
+                    cleanup(state._c[k].r, true);
+                    state._c[k].a = false;
+                }
                 rootElement._m = null;
             }
         };
@@ -627,12 +731,10 @@ var spiki = (() => {
     var raw = (o) => {
         if (!isPlain(o)) return o;
         var target = o._t || o;
-        if (Array.isArray(target)) return target.map(e => raw(e));
+        if (Array.isArray(target)) return target.map(raw);
         var result = {};
         for (var i in target) {
-            if (Object.prototype.hasOwnProperty.call(target, i) && i.charCodeAt(0) !== 36 && i.charCodeAt(0) !== 95) {
-                result[i] = raw(target[i]);
-            }
+            if (has(target, i) && i[0] !== '$' && i[0] !== '_') result[i] = raw(target[i]);
         }
         return result;
     };
@@ -652,14 +754,10 @@ var spiki = (() => {
             for (var i = 0; i < els.length; i++) mount(els[i]);
         },
         store: (name, value) => {
-            if (value === undefined) {
-                return globalStore[name];
-            }
+            if (value === undefined) return globalStore[name];
             globalStore[name] = value;
             var store = globalStore[name];
-            if (store && typeof store.init === 'function') {
-                store.init.call(store);
-            }
+            if (store && typeof store.init === 'function') store.init.call(store);
             return store;
         },
         raw: raw,
@@ -668,18 +766,20 @@ var spiki = (() => {
     };
 })();
 
-    window.spiki = spiki;
 
-    if (typeof document !== 'undefined') {
-        var init = () => {
-            document.dispatchEvent(new CustomEvent('spiki:init'));
-            spiki.start();
-        };
+window.spiki = spiki;
 
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', init);
-        } else {
-            init();
-        }
+if (typeof document !== 'undefined') {
+    var init = () => {
+        document.dispatchEvent(new CustomEvent('spiki:init'));
+        spiki.start();
+    };
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
     }
+}
+
 })();
