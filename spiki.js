@@ -488,10 +488,12 @@ var spiki = (() => {
             }
         };
 
-        var applyPlan = (plan, el, scope, parentCleanups) => {
+        // nodes: s-for row node list, kept in sync by structural plans
+        var applyPlan = (plan, el, scope, parentCleanups, nodes) => {
             if (!plan) return;
 
             if (plan.k === 'cmp') {
+                nodes && nodes.push(el);
                 var component = mount(el, scope);
                 if (component) parentCleanups.push(component.unmount);
                 return;
@@ -499,6 +501,7 @@ var spiki = (() => {
 
             if (plan.k === 'if') {
                 var end = marker(el);
+                nodes && nodes.push(end);
                 var active = null;
                 var cBranch = [];
                 parentCleanups.push(() => runCleanups(cBranch));
@@ -511,9 +514,11 @@ var spiki = (() => {
                             active.removeAttribute('s-if');
                             applyPlan(plan.s, active, scope, cBranch);
                             end.parentNode.insertBefore(active, end);
+                            nodes && nodes.splice(nodes.indexOf(end), 0, active);
                         }
                     } else if (active) {
                         runCleanups(cBranch); cBranch.length = 0;
+                        nodes && nodes.splice(nodes.indexOf(active), 1);
                         active.remove(); active = null;
                     }
                 });
@@ -524,6 +529,7 @@ var spiki = (() => {
                 var alias = plan.a, idxAlias = plan.ia;
                 var listPath = plan.lp, keyPath = plan.kp;
                 var end = marker(el);
+                nodes && nodes.push(end);
                 var nodePool = new Map();
                 var gen = 0;
                 var selCache;
@@ -585,10 +591,12 @@ var spiki = (() => {
                             Object.defineProperty(rowData, '_i', { value: true });
                             rowData[alias] = item; if (idxAlias) rowData[idxAlias] = key;
                             var rowScope = makeReactive(rowData);
-                            var rowNodes = Array.prototype.slice.call(clone.childNodes);
+                            var tplNodes = Array.prototype.slice.call(clone.childNodes);
+                            var rowNodes = [];
                             var rowCleanups = [];
-                            for (var n = 0; n < rowNodes.length; n++) {
-                                if (plan.rp[n]) applyPlan(plan.rp[n], rowNodes[n], rowScope, rowCleanups);
+                            for (var n = 0; n < tplNodes.length; n++) {
+                                if (plan.rp[n]) applyPlan(plan.rp[n], tplNodes[n], rowScope, rowCleanups, rowNodes);
+                                else rowNodes.push(tplNodes[n]);
                             }
                             row = { n: rowNodes, s: rowScope, r: rowData, c: rowCleanups, o: -1, g: gen };
                             nodePool.set(unique, row);
@@ -658,6 +666,7 @@ var spiki = (() => {
                 return;
             }
 
+            nodes && nodes.push(el);
             if (plan.cls && !el._n) el._n = plan.cls;
             if (plan.r) for (var i = 0; i < plan.r.length; i++) {
                 const refName = plan.r[i];
