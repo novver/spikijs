@@ -5,7 +5,6 @@
 (function () {
 "use strict";
 
-
 var spiki = (() => {
     var nullObj = () => Object.create(null);
     var cmpReg = nullObj();
@@ -20,6 +19,7 @@ var spiki = (() => {
 
     var captureEvents = { blur:1, focus:1, scroll:1, load:1, error:1, mouseenter:1, mouseleave:1, toggle:1 };
 
+    // Queue an effect once; flush all queued effects in a microtask.
     var nextTick = (fn) => {
         if (fn._q) return;
         fn._q = true;
@@ -38,6 +38,7 @@ var spiki = (() => {
         }
     };
 
+    // Resolve a binding path to its parent object and last key.
     var parentOf = (scope, path) => {
         if (typeof path === 'string') return scope;
         var ctx = scope, i = 0;
@@ -46,25 +47,29 @@ var spiki = (() => {
     };
     var lastKey = (path) => typeof path === 'string' ? path : path[path.length - 1];
 
+    var warnUndefined = (path) => console.warn('[spikijs] Property undefined: ' +
+        (Array.isArray(path) ? path.join('.') : path));
+
+    // Read a path value; warn when the property is undefined.
     var evalPath = (scope, path) => {
         var ctx = parentOf(scope, path);
         var val = ctx && ctx[lastKey(path)];
-        if (val === undefined) {
-            console.warn('[spikijs] Property undefined: ' +
-                (Array.isArray(path) ? path.join('.') : path));
-        }
+        if (val === undefined) warnUndefined(path);
         return { ctx: ctx, val: val };
     };
+    // Call the function at a path with its parent as `this`.
     var callPath = (scope, path, arg) => {
         var res = evalPath(scope, path);
         if (typeof res.val === 'function') return res.val.call(res.ctx, arg);
     };
+    // Replace an element with an empty text anchor for s-if/s-for.
     var marker = (el) => {
         var end = document.createTextNode('');
         el.replaceWith(end);
         return end;
     };
 
+    // Longest increasing subsequence: rows that need not move.
     var getLIS = (arr) => {
         var p = arr.slice(), res = [], i, j, u, v, c;
         for (i = 0; i < arr.length; i++) {
@@ -88,6 +93,7 @@ var spiki = (() => {
         return res;
     };
 
+    // Mutating array methods notify the list version dependency.
     var arrMethods = ['push', 'pop', 'shift', 'unshift', 'splice', 'sort', 'reverse'];
     var arrInst = nullObj();
 
@@ -106,6 +112,7 @@ var spiki = (() => {
         };
     }
 
+    // Subscribe the running effect to one property dependency.
     var track = (target, key) => {
         var deps = target._d;
         if (!activeEffect) return deps && deps[key];
@@ -126,6 +133,7 @@ var spiki = (() => {
         for (var effect of dep) effect.s ? effect.s(effect) : effect();
     };
 
+    // Bump a dependency version and notify its effects.
     var trigger = (target, key) => {
         if (!pauseTracking && target._d && target._d[key]) {
             var dep = target._d[key];
@@ -134,6 +142,7 @@ var spiki = (() => {
         }
     };
 
+    // Unsubscribe an effect; on dispose, drop empty dependencies.
     var cleanup = (runner, dispose) => {
         var i = runner.d.length;
         while (i--) {
@@ -148,6 +157,7 @@ var spiki = (() => {
         if (runner.v) runner.v.length = 0;
     };
 
+    // Run fn while recording every property it reads.
     var runTracked = (runner, fn) => {
         cleanup(runner);
         var prev = activeEffect;
@@ -155,6 +165,7 @@ var spiki = (() => {
         try { return fn(); } finally { activeEffect = prev; }
     };
 
+    // Reactive effect: rerun only when a dependency value changed.
     var effect = (fn, sched) => {
         var runner = () => {
             if (runner.x) return;
@@ -180,6 +191,7 @@ var spiki = (() => {
     var wrap = (v) => isPlain(v) ? makeReactive(v) : v;
     var addEffect = (arr, fn) => arr.push(effect(fn, nextTick));
 
+    // Deep reactivity via Proxy; getters act as cached computeds.
     var makeReactive = (obj) => {
         if (!isPlain(obj) || obj._y) return obj;
         if (has(obj, '_p')) return obj._p;
@@ -194,7 +206,13 @@ var spiki = (() => {
                 if (isArr && arrInst[key]) return arrInst[key];
 
                 var comp = target._c && has(target._c, key) ? target._c[key] : null;
-                var desc = comp ? null : Object.getOwnPropertyDescriptor(target, key);
+                var desc = comp && receiver === target._p ? null
+                    : Object.getOwnPropertyDescriptor(target, key);
+                if (desc && desc.get && receiver !== target._p) {
+                    // Inherited getter: `this` differs per row, so skip
+                    // the shared cache and evaluate it for this scope.
+                    return wrap(desc.get.call(receiver));
+                }
                 if (!comp && desc && desc.get) {
                     var r = () => runTracked(r, () => {
                         var old = comp.v, had = comp.h;
@@ -226,6 +244,7 @@ var spiki = (() => {
                     track(target, key);
                     return wrap(target[key]);
                 }
+                // Track missing keys so adding them later triggers effects.
                 if (!(key in target)) track(target, key);
                 return wrap(Reflect.get(target, key, receiver));
             },
@@ -280,6 +299,7 @@ var spiki = (() => {
 
     globalStore = makeReactive({});
 
+    // DOM writers for bindings; class merges static and bound classes.
     var domOps = Object.create(null);
     domOps.text = (el, val) => { el.textContent = val == null ? '' : val; };
     domOps.html = (el, val) => { el.innerHTML = val == null ? '' : val; };
@@ -325,6 +345,7 @@ var spiki = (() => {
         }
     };
 
+    // Parse a template once into a reusable plan (rows share it).
     var compilePlan = (el, isRoot, ignoreIf) => {
         if (el.nodeType !== 1 || el.hasAttribute('s-ignore')) return null;
         if (!isRoot && el.hasAttribute('s-data')) return { k: 'cmp' };
@@ -408,6 +429,7 @@ var spiki = (() => {
         return plan;
     };
 
+    // Create a component instance: state, scope, events, cleanups.
     var mount = (rootElement, parentScope) => {
         if (rootElement._m) return rootElement._m;
 
@@ -426,6 +448,7 @@ var spiki = (() => {
         var cleanups = [];
         var listeners = nullObj();
 
+        // One delegated listener per event type for the component.
         var handle = (event) => {
             var target = event.target;
             var type = event.type;
@@ -475,9 +498,11 @@ var spiki = (() => {
             }
         };
 
+        // Write a binding only when its primitive value changed.
         var runBinding = (binding, el, scope) => {
             var ctx = parentOf(scope, binding.p);
             var val = ctx && ctx[lastKey(binding.p)];
+            if (val === undefined) warnUndefined(binding.p);
             if (typeof val === 'function') val = val.call(ctx, el);
             if (binding.t === 'attr' && binding.g) val = !val;
             if (val === binding._v && (val === null || typeof val !== 'object')) return;
@@ -490,7 +515,7 @@ var spiki = (() => {
             }
         };
 
-        // nodes: s-for row node list, kept in sync by structural plans
+        // Instantiate a plan; nodes keeps s-for row nodes in sync.
         var applyPlan = (plan, el, scope, parentCleanups, nodes) => {
             if (!plan) return;
 
@@ -739,6 +764,7 @@ var spiki = (() => {
         return instance;
     };
 
+    // Deep-copy state without proxies or internal $-/_ keys.
     var raw = (o) => {
         if (!isPlain(o)) return o;
         var target = o._t || o;
@@ -750,6 +776,7 @@ var spiki = (() => {
         return result;
     };
 
+    // Public API: register, start, store, raw, mount, unmount.
     return {
         data: (name, ...fns) => {
             cmpReg[name] = fns.length === 1 ? fns[0] : () => {
